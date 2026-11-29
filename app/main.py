@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
@@ -24,7 +24,7 @@ from app.cmc_client import CMCAsyncClient, CMCClientError
 
 app = FastAPI(
     title="Cross Sets — CoinMarketCap Market Intelligence & Analyze Desk",
-    version="2.0.0",
+    version="2.1.0",
     description="Cross-market relationship intelligence powered strictly by CoinMarketCap API.",
 )
 
@@ -39,6 +39,127 @@ STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 cmc = CMCAsyncClient()
+
+
+def _extract_point_price(item: Dict[str, Any], convert: str = "USD") -> Optional[float]:
+    """
+    Safely extracts a numeric price from CoinMarketCap v1, v2, v3, or v5 historical items.
+    Handles both dict-shaped `quote: {"USD": {"price": ...}}` and list-shaped `quote: [{"price": ...}]`.
+    """
+    if not isinstance(item, dict):
+        return None
+
+    for direct_key in ("price", "close", "value"):
+        if item.get(direct_key) is not None:
+            try:
+                return float(item[direct_key])
+            except (TypeError, ValueError):
+                pass
+
+    quote = item.get("quote")
+    if isinstance(quote, dict):
+        target = quote.get(convert) or (next(iter(quote.values())) if quote else None)
+        if isinstance(target, dict):
+            for k in ("price", "close", "value"):
+                if target.get(k) is not None:
+                    return float(target[k])
+    elif isinstance(quote, list) and quote:
+        first = quote[0]
+        if isinstance(first, dict):
+            for k in ("price", "close", "value"):
+                if first.get(k) is not None:
+                    return float(first[k])
+
+    return None
+
+
+def _parse_cmc_history_payload(
+    payload: Dict[str, Any],
+    asset_id: int,
+    convert: str = "USD",
+) -> Tuple[str, str, Dict[str, float]]:
+    """
+    Parses historical time series from CMC /v3/cryptocurrency/quotes/historical,
+    /v2/cryptocurrency/quotes/historical, or /v5/cryptocurrency/ohlcv/historical
+    into (symbol, name, {YYYY-MM-DD: price}).
+    """
+    raw_data = payload.get("data")
+    asset_obj: Dict[str, Any] = {}
+
+    if isinstance(raw_data, dict):
+        if str(asset_id) in raw_data and isinstance(raw_data[str(asset_id)], dict):
+            asset_obj = raw_data[str(asset_id)]
+        else:
+            asset_obj = raw_data
+    elif isinstance(raw_data, list) and raw_data:
+        asset_obj = raw_data[0] if isinstance(raw_data[0], dict) else {}
+
+    symbol = str(asset_obj.get("symbol") or f"ID-{asset_id}")
+    name = str(asset_obj.get("name") or symbol)
+
+    points = (
+        asset_obj.get("quotes")
+        or asset_obj.get("ohlcv")
+        or asset_obj.get("values")
+        or (raw_data if isinstance(raw_data, list) else [])
+    )
+
+    series_by_day: Dict[str, float] = {}
+    for pt in points:
+        if not isinstance(pt, dict):
+            continue
+        ts_raw = pt.get("timestamp") or pt.get("time_close") or pt.get("time_open") or pt.get("date")
+        if not ts_raw:
+            continue
+        day_key = str(ts_raw)[:10]
+        price = _extract_point_price(pt, convert=convert)
+        if price is not None and price > 0:
+            series_by_day[day_key] = price
+
+    return symbol, name, series_by_day
+
+
+async def _fetch_asset_history_resilient(
+    asset_id: int,
+    days: int,
+    convert: str = "USD",
+) -> Tuple[str, str, Dict[str, float]]:
+    """
+    Fetches historical daily series for a CMC crypto_id using a 3-step endpoint cascade:
+      1. GET /v3/cryptocurrency/quotes/historical (interval='daily' & count=days)
+      2. GET /v2/cryptocurrency/quotes/historical (fallback)
+      3. GET /v5/cryptocurrency/ohlcv/historical (without convert param)
+    """
+    last_error: Optional[Exception] = None
+
+    attempts = [
+        (
+            "/v3/cryptocurrency/quotes/historical",
+            {"id": asset_id, "count": days, "interval": "daily", "convert": convert},
+        ),
+        (
+            "/v2/cryptocurrency/quotes/historical",
+            {"id": asset_id, "count": days, "interval": "daily", "convert": convert},
+        ),
+        (
+            "/v5/cryptocurrency/ohlcv/historical",
+            {"id": asset_id, "count": days, "interval": "1d"},
+        ),
+    ]
+
+    for endpoint, params in attempts:
+        try:
+            resp = await cmc.get(endpoint, params=params, ttl_override=120)
+            symbol, name, series_map = _parse_cmc_history_payload(resp, asset_id=asset_id, convert=convert)
+            if len(series_map) >= 3:
+                return symbol, name, series_map
+        except Exception as exc:
+            last_error = exc
+            continue
+
+    if isinstance(last_error, CMCClientError):
+        raise last_error
+    raise CMCClientError(f"Unable to retrieve historical series for CMC asset ID {asset_id}.", status_code=502)
 
 
 @app.get("/", include_in_schema=False)
@@ -62,7 +183,6 @@ async def health_check() -> Dict[str, Any]:
             "/v1/cryptocurrency/listings/latest",
             "/v1/cryptocurrency/categories",
             "/v1/global-metrics/quotes/latest",
-            "/v3/cryptocurrency/quotes/latest",
             "/v3/cryptocurrency/quotes/historical",
             "/v3/index/cmc20-historical",
             "/v4/dex/spot-pairs/latest",
@@ -75,11 +195,6 @@ async def get_markets_overview(
     limit: int = Query(default=16, ge=6, le=50),
     convert: str = Query(default="USD"),
 ) -> Dict[str, Any]:
-    """
-    Fetches live CoinMarketCap Markets board (/v1/cryptocurrency/listings/latest),
-    CMC Market Sector Heatmaps (/v1/cryptocurrency/categories),
-    and CMC Global Metrics (/v1/global-metrics/quotes/latest).
-    """
     if not cmc.is_configured:
         return _fallback_overview()
 
@@ -95,7 +210,6 @@ async def get_markets_overview(
             ttl_override=60,
         )
 
-        # Fetch CMC Market Sectors / Categories for Heatmaps
         try:
             cat_resp = await cmc.get(
                 "/v1/cryptocurrency/categories",
@@ -138,61 +252,45 @@ async def analyze_cmc_pair(
     days: int = Query(default=30, ge=7, le=180),
     convert: str = Query(default="USD"),
 ) -> Dict[str, Any]:
-    """
-    Runs Polars vectorization across CoinMarketCap historical quotes (/v3/cryptocurrency/quotes/historical)
-    and the CoinMarketCap 20 Index (/v3/index/cmc20-historical) to output all 4 relationship models
-    and performance statistics.
-    """
     if not cmc.is_configured:
         return _fallback_pair_analysis(asset_a_id=asset_a_id, asset_b_id=asset_b_id, days=days)
 
     try:
-        time_end = datetime.now(timezone.utc)
-        time_start = time_end - timedelta(days=days)
-        t_start = time_start.strftime("%Y-%m-%dT%H:%M:%SZ")
-        t_end = time_end.strftime("%Y-%m-%dT%H:%M:%SZ")
+        sym_a, name_a, map_a = await _fetch_asset_history_resilient(asset_a_id, days=days, convert=convert)
+        sym_b, name_b, map_b = await _fetch_asset_history_resilient(asset_b_id, days=days, convert=convert)
 
-        hist_a = await cmc.get(
-            "/v3/cryptocurrency/quotes/historical",
-            params={"id": asset_a_id, "time_start": t_start, "time_end": t_end, "interval": "1d", "convert": convert},
-            ttl_override=120,
-        )
-        hist_b = await cmc.get(
-            "/v3/cryptocurrency/quotes/historical",
-            params={"id": asset_b_id, "time_start": t_start, "time_end": t_end, "interval": "1d", "convert": convert},
-            ttl_override=120,
-        )
+        common_dates = sorted(set(map_a.keys()) & set(map_b.keys()))
+        if len(common_dates) < 3:
+            sorted_a = [map_a[k] for k in sorted(map_a.keys())]
+            sorted_b = [map_b[k] for k in sorted(map_b.keys())]
+            min_len = min(len(sorted_a), len(sorted_b))
+            common_dates = sorted(map_a.keys())[-min_len:]
+            prices_a = sorted_a[-min_len:]
+            prices_b = sorted_b[-min_len:]
+        else:
+            prices_a = [map_a[d] for d in common_dates]
+            prices_b = [map_b[d] for d in common_dates]
 
-        # CoinMarketCap 20 Index historical series for market-neutral beta adjustment
+        cmc20_map: Dict[str, float] = {}
         try:
             cmc20_resp = await cmc.get(
                 "/v3/index/cmc20-historical",
-                params={"time_start": t_start, "time_end": t_end, "interval": "1d"},
+                params={"count": days, "interval": "daily"},
                 ttl_override=120,
             )
-            idx_raw = cmc20_resp.get("data") or []
-        except CMCClientError:
-            idx_raw = []
+            _, _, cmc20_map = _parse_cmc_history_payload(cmc20_resp, asset_id=0, convert=convert)
+        except Exception:
+            cmc20_map = {}
 
-        data_a = hist_a.get("data") or {}
-        data_b = hist_b.get("data") or {}
-        quotes_a = data_a.get("quotes") or []
-        quotes_b = data_b.get("quotes") or []
-
-        timestamps = [q["timestamp"][:10] for q in quotes_a]
-        prices_a = [float(q["quote"][convert]["price"]) for q in quotes_a]
-        prices_b = [float(q["quote"][convert]["price"]) for q in quotes_b]
-
-        cmc20_vals = [
-            float(p.get("value") or (p.get("quote") or {}).get("USD", {}).get("price") or 0.0)
-            for p in idx_raw
-            if (p.get("value") or (p.get("quote") or {}).get("USD", {}).get("price"))
-        ]
-        if len(cmc20_vals) < len(timestamps):
+        if cmc20_map and all(d in cmc20_map for d in common_dates):
+            cmc20_vals = [cmc20_map[d] for d in common_dates]
+        elif len(cmc20_map) >= len(common_dates):
+            cmc20_vals = [cmc20_map[k] for k in sorted(cmc20_map.keys())][-len(common_dates):]
+        else:
             cmc20_vals = prices_b[:]
 
         analytics = compute_four_models_and_performance(
-            timestamps=timestamps,
+            timestamps=common_dates,
             prices_a=prices_a,
             prices_b=prices_b,
             cmc20_series=cmc20_vals,
@@ -202,17 +300,18 @@ async def analyze_cmc_pair(
             "mode": "LIVE_CMC_API",
             "currency": convert,
             "days": days,
-            "asset_a": {"id": asset_a_id, "symbol": data_a.get("symbol", "A"), "name": data_a.get("name", "Market A")},
-            "asset_b": {"id": asset_b_id, "symbol": data_b.get("symbol", "B"), "name": data_b.get("name", "Market B")},
+            "asset_a": {"id": asset_a_id, "symbol": sym_a, "name": name_a},
+            "asset_b": {"id": asset_b_id, "symbol": sym_b, "name": name_b},
             **analytics,
         }
     except CMCClientError as exc:
         raise HTTPException(status_code=exc.status_code, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Analysis computation error: {exc}")
 
 
 @app.get("/api/v1/markets/dex-basis")
 async def get_dex_basis() -> Dict[str, Any]:
-    """Compares CEX spot quotes against CMC DEX spot pairs (/v4/dex/spot-pairs/latest)."""
     if not cmc.is_configured:
         return {"mode": "FALLBACK", "rows": _fallback_dex_basis()}
 
@@ -235,15 +334,12 @@ async def get_dex_basis() -> Dict[str, Any]:
 
 @app.get("/api/v1/evidence")
 async def get_api_evidence() -> Dict[str, Any]:
-    """Returns redacted CoinMarketCap API request/response logs for hackathon verification."""
     return {
         "cmc_key_configured": cmc.is_configured,
         "call_count": len(cmc.evidence_log),
         "calls": cmc.evidence_log,
     }
 
-
-# --- Deterministic Fallback Payloads (Only used if CMC_API_KEY is missing) ---
 
 def _fallback_sector_heatmap() -> List[Dict[str, Any]]:
     return [
@@ -265,11 +361,6 @@ def _fallback_overview() -> Dict[str, Any]:
         {"id": 5426, "rank": 4, "name": "Solana", "symbol": "SOL", "price": 224.60, "percent_change_1h": 0.68, "percent_change_24h": 4.92, "percent_change_7d": 9.85, "volume_24h": 7950000000.0, "market_cap": 106000000000.0, "market_cap_dominance": 3.3, "turnover_pct": 7.50},
         {"id": 1839, "rank": 5, "name": "BNB", "symbol": "BNB", "price": 642.10, "percent_change_1h": 0.12, "percent_change_24h": 1.15, "percent_change_7d": 2.80, "volume_24h": 2100000000.0, "market_cap": 93500000000.0, "market_cap_dominance": 2.9, "turnover_pct": 2.25},
         {"id": 52, "rank": 6, "name": "XRP", "symbol": "XRP", "price": 1.48, "percent_change_1h": -0.18, "percent_change_24h": -1.12, "percent_change_7d": 11.40, "volume_24h": 5400000000.0, "market_cap": 84200000000.0, "market_cap_dominance": 2.6, "turnover_pct": 6.41},
-        {"id": 2010, "rank": 9, "name": "Cardano", "symbol": "ADA", "price": 0.94, "percent_change_1h": 0.31, "percent_change_24h": 2.84, "percent_change_7d": 7.15, "volume_24h": 1480000000.0, "market_cap": 33100000000.0, "market_cap_dominance": 1.0, "turnover_pct": 4.47},
-        {"id": 5805, "rank": 11, "name": "Avalanche", "symbol": "AVAX", "price": 41.20, "percent_change_1h": 0.52, "percent_change_24h": 3.90, "percent_change_7d": 6.45, "volume_24h": 920000000.0, "market_cap": 16800000000.0, "market_cap_dominance": 0.5, "turnover_pct": 5.48},
-        {"id": 1975, "rank": 13, "name": "Chainlink", "symbol": "LINK", "price": 19.45, "percent_change_1h": 0.44, "percent_change_24h": 4.18, "percent_change_7d": 8.90, "volume_24h": 840000000.0, "market_cap": 12200000000.0, "market_cap_dominance": 0.4, "turnover_pct": 6.89},
-        {"id": 7083, "rank": 18, "name": "Uniswap", "symbol": "UNI", "price": 12.80, "percent_change_1h": -0.09, "percent_change_24h": 1.65, "percent_change_7d": 4.10, "volume_24h": 410000000.0, "market_cap": 7680000000.0, "market_cap_dominance": 0.2, "turnover_pct": 5.34},
-        {"id": 7278, "rank": 24, "name": "Aave", "symbol": "AAVE", "price": 198.40, "percent_change_1h": 0.72, "percent_change_24h": 5.10, "percent_change_7d": 12.30, "volume_24h": 510000000.0, "market_cap": 2980000000.0, "market_cap_dominance": 0.1, "turnover_pct": 17.11},
     ]
     return {
         "mode": "DEMO_SAMPLE",
@@ -311,4 +402,4 @@ def _fallback_pair_analysis(asset_a_id: int, asset_b_id: int, days: int) -> Dict
         "asset_a": {"id": asset_a_id, "symbol": "SOL", "name": "Solana"},
         "asset_b": {"id": asset_b_id, "symbol": "ETH", "name": "Ethereum"},
         **analytics,
-    }
+}

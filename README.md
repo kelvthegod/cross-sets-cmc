@@ -1,4 +1,4 @@
-# Cross Sets CMC — CoinMarketCap Cross-Market Intelligence and Analyze Desk and Platform.
+# Cross Sets CMC — Cross-Market Intelligence and Analyze Desk and Platform.
 
 ## Overview
 Cross Sets CMC enables users, traders and researchers to analyze relationships across CoinMarketCap's live cryptocurrency markets, sector categories, DEX liquidity pools, and the CoinMarketCap 20 Index on one simple, single, unified comparable scale.
@@ -7,10 +7,15 @@ Cross Sets CMC enables users, traders and researchers to analyze relationships a
 **Hackathon:** Build with CMC: API Hackathon  
 **Selected Track:** Data and Visualisation
 **Stack:** `FastAPI` + `Polars` + `httpx` + `TradingView Lightweight Charts`
+
 **Live Web App:** [live website](https://cross-sets-cmc.onrender.com/)
+
 **Unified Full-Screen Desk:** [dashboard](https://cross-sets-cmc.onrender.com/dashboard)
+
 **Live API Call Telemetry:** [api/v1/evidence](https://cross-sets-cmc.onrender.com/api/v1/evidence)
+
 **Demo Video:** [Watch the Demo Walkthrough](https://youtu.be/IDwT9HpEQwM?si=eUosePfCbD8k44Q5)  
+
 **DoraHacks BUIDL:** [DoraHacks Submission](https://dorahacks.io/build/52847)  
 
 ---
@@ -52,7 +57,7 @@ Instead of comparing tokens manually across separate tabs; users, traders and re
 
 ---
 
-## 3. Visible Evidence of a Real CoinMarketCap API Call
+## 3. Evidence of a Real CoinMarketCap API Call
 
 Cross Sets CMC also exposes a live, telemetry endpoint at [`/api/v1/evidence`](https://cross-sets-cmc.onrender.com/api/v1/evidence) and inside the Unified Desk UI so judges can inspect live request parameters, `credit_count`, and response payloads in real time.
 
@@ -96,14 +101,14 @@ resp = await client.get(
 
 ---
 
-## 4. API Feedback: What Worked Well and What Got in the Way
+## 4. API Feedback
 
-* **What the API made possible:** Combining `/v1/cryptocurrency/categories`, `/v3/cryptocurrency/quotes/historical`, and `/v3/index/cmc20-historical` under one unified Pro API key allowed Cross Sets CMC to compute live sector heatmaps, pair ratio Z-scores, and index-neutral beta regressions in a single Polars pipeline with transparent `credit_count` telemetry.
+* **What worked well and What the API made possible:** Combining `/v1/cryptocurrency/categories`, `/v3/cryptocurrency/quotes/historical`, and `/v3/index/cmc20-historical` under one unified Pro API key allowed Cross Sets CMC to compute live sector heatmaps, pair ratio Z-scores, and index-neutral beta regressions in a single Polars pipeline with transparent `credit_count` telemetry.
 
 * **What got in the way:** On-chain DEX endpoints (`/v4/dex/spot-pairs/latest`) index liquidity pools by contract address and `network_slug` rather than canonical `crypto_id`, requiring extra symbol-normalization logic when joining DEX pool execution quotes against CEX spot listings. Additionally, `/v3` historical endpoints require `interval=daily` and return `quote` structures that differ slightly from `/v1` spot listings, requiring defensive response parsing.
 
 ---
 
-## 5. Local Setup & Security Hygiene
+## 5. Local Setup
 
 API keys are loaded strictly from environment variables via `python-dotenv` and excluded from Git via `.gitignore`.

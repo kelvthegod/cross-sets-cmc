@@ -172,7 +172,7 @@ async def serve_dashboard() -> FileResponse:
     return FileResponse(STATIC_DIR / "dashboard.html")
 
 
-@app.get("/api/v1/health")
+@app.api_route("/api/v1/health", methods=["GET", "HEAD"])
 async def health_check() -> Dict[str, Any]:
     return {
         "service": "cross-sets-cmc-platform",
